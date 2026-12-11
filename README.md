@@ -40,3 +40,10 @@ A full Linux desktop GUI (such as Openbox + Thunar over X11/Xtigervnc) cannot ru
    ```
 
    Then open VNC in GhostOS and tap Reconnect.
+
+## Ideas & Contributions
+
+Feel free to fork this repo, open an issue, or submit a pull request if you want to build on this:
+- Improve `VncView.java` framebuffer handling, encodings, or input mapping.
+- Refine the Termux APK build pipeline or PRoot Debian setup scripts.
+- Take the runtime or UI in a completely new direction.
