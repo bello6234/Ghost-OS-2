@@ -1,0 +1,837 @@
+package com.ghost.ghostos.runtime;
+
+import android.app.Activity;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * GhostOS Mobile Linux UI (Phase 1H.4).
+ *
+ * Three-destination dark Linux environment:
+ * - Home: GhostOS branding, Debian 13 ARM64 telemetry, rootfs status, Start/Stop/Reset controls.
+ * - Terminal: Dedicated dark monospace command runner with separate stdout/stderr styling,
+ *   command history, Execute/Cancel/Clear, and keyboard adjustResize support.
+ * - Settings: Runtime paths, UID/ABI, foreground service mode, and milestone capability notes.
+ */
+public class MainActivity extends Activity implements RuntimeService.StateListener {
+    private static final String TAG = "GhostOS-MainActivity";
+    private static final int REQ_POST_NOTIFICATIONS = 101;
+    private static final int TAB_HOME = 0;
+    private static final int TAB_TERMINAL = 1;
+    private static final int TAB_SETTINGS = 2;
+
+    private int activeTab = TAB_HOME;
+
+    // Navigation & screen containers
+    private FrameLayout contentFrame;
+    private View homeView;
+    private View terminalView;
+    private View settingsView;
+    private Button navHomeBtn;
+    private Button navTerminalBtn;
+    private Button navSettingsBtn;
+
+    // Home dashboard widgets
+    private TextView homeStateBadge;
+    private TextView homeRootfsValue;
+    private TextView homeStateValue;
+    private TextView homeGenValue;
+    private TextView homeProcsValue;
+    private TextView homeLockValue;
+    private TextView homeErrorBanner;
+    private Button startButton;
+    private Button stopButton;
+    private Button resetButton;
+    private Button openTerminalButton;
+
+    // Terminal widgets & bounded batched output state
+    private static final int MAX_TERMINAL_CHARS = 24_000;
+    private static final int TRIM_TARGET_CHARS = 18_000;
+    private static final long UI_FLUSH_INTERVAL_MS = 60L;
+    private static final String DISCARD_BANNER_PREFIX = "[... earlier terminal output discarded; ";
+
+    private static final class OutputSpan {
+        final String text;
+        final int color;
+        OutputSpan(String text, int color) {
+            this.text = text;
+            this.color = color;
+        }
+    }
+
+    private TextView termStateBadge;
+    private ScrollView termScroll;
+    private TextView termOutputView;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Object outputQueueLock = new Object();
+    private final ArrayDeque<OutputSpan> pendingOutputQueue = new ArrayDeque<>();
+    private int pendingOutputChars = 0;
+    private long pendingDiscardedChars = 0;
+    private long totalDiscardedChars = 0;
+    private boolean flushScheduled = false;
+    private boolean scrollScheduled = false;
+    private final Runnable flushRunnable = this::flushTerminalQueue;
+    private EditText commandInput;
+    private Button execButton;
+    private Button cancelButton;
+    private Button clearButton;
+    private Button histPrevButton;
+    private Button histNextButton;
+
+    // Settings widgets
+    private TextView settingsInfoView;
+
+    // Runtime & command state
+    private RuntimeService runtimeService;
+    private boolean bound = false;
+    private volatile String activeCommandSessionId = null;
+    private RuntimeState.State lastKnownState = RuntimeState.State.STOPPED;
+    private long lastKnownGen = 0L;
+    private int lastKnownProcs = 0;
+
+    private final List<String> commandHistory = new ArrayList<>();
+    private int historyCursor = 0;
+
+    private final ServiceConnection connection = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {
+            RuntimeService.LocalBinder binder = (RuntimeService.LocalBinder) service;
+            runtimeService = binder.getService();
+            bound = true;
+            runtimeService.addStateListener(MainActivity.this);
+            refreshRootfsAndSettings();
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            bound = false;
+            runtimeService = null;
+            runOnUiThread(() -> onRuntimeStateChanged(RuntimeState.State.STOPPED, lastKnownGen, 0, "Service disconnected"));
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        Log.i(TAG, "onCreate");
+
+        getWindow().setStatusBarColor(GhostTheme.BG_PRIMARY);
+        getWindow().setNavigationBarColor(GhostTheme.BG_SURFACE);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(GhostTheme.BG_PRIMARY);
+
+        contentFrame = new FrameLayout(this);
+        LinearLayout.LayoutParams frameLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f);
+        contentFrame.setLayoutParams(frameLp);
+
+        homeView = buildHomeView();
+        terminalView = buildTerminalView();
+        settingsView = buildSettingsView();
+
+        contentFrame.addView(homeView);
+        contentFrame.addView(terminalView);
+        contentFrame.addView(settingsView);
+        root.addView(contentFrame);
+
+        root.addView(buildBottomNav());
+        setContentView(root);
+
+        selectTab(TAB_HOME);
+        GhostTheme.styleButtonEnabled(this, startButton, false, GhostTheme.ACCENT_GREEN);
+        GhostTheme.styleButtonEnabled(this, stopButton, false, GhostTheme.ACCENT_RED);
+        GhostTheme.styleButtonEnabled(this, execButton, false, GhostTheme.ACCENT_BLUE);
+        GhostTheme.styleButtonEnabled(this, cancelButton, false, GhostTheme.ACCENT_RED);
+        appendTerminalSpan("GhostOS Debian 13 ARM64 Command Runner (non-interactive; PTY planned in 1I).\n",
+            GhostTheme.TEXT_MUTED);
+        appendTerminalSpan("Tap 'Start Debian' on Home, then run commands here.\n\n", GhostTheme.TEXT_MUTED);
+
+        requestNotificationPermissionIfNeeded();
+        refreshRootfsAndSettings();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        Intent bindIntent = new Intent(this, RuntimeService.class);
+        bindService(bindIntent, connection, Context.BIND_AUTO_CREATE);
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (bound) {
+            if (runtimeService != null) {
+                runtimeService.removeStateListener(this);
+            }
+            unbindService(connection);
+            bound = false;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null);
+        super.onDestroy();
+    }
+
+    private View buildHomeView() {
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        int pad = GhostTheme.dp(this, 16);
+        container.setPadding(pad, pad, pad, pad);
+
+        // Header row: Branding + live status pill
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout brandCol = new LinearLayout(this);
+        brandCol.setOrientation(LinearLayout.VERTICAL);
+        brandCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f));
+
+        TextView brand = new TextView(this);
+        brand.setText("GhostOS");
+        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        brand.setTextColor(GhostTheme.TEXT_PRIMARY);
+        brandCol.addView(brand);
+
+        TextView distro = GhostTheme.monoLabel(this, "Debian 13 (Trixie) • ARM64", 12, GhostTheme.ACCENT_BLUE);
+        brandCol.addView(distro);
+        header.addView(brandCol);
+
+        homeStateBadge = new TextView(this);
+        homeStateBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        GhostTheme.applyStatusBadge(this, homeStateBadge, RuntimeState.State.STOPPED);
+        header.addView(homeStateBadge);
+        container.addView(header);
+
+        // Runtime telemetry box
+        container.addView(GhostTheme.sectionHeader(this, "ENVIRONMENT & TELEMETRY"));
+
+        LinearLayout telemetry = new LinearLayout(this);
+        telemetry.setOrientation(LinearLayout.VERTICAL);
+        telemetry.setBackground(GhostTheme.boxDrawable(this, GhostTheme.BG_SURFACE, GhostTheme.BORDER, 10));
+        int tPad = GhostTheme.dp(this, 14);
+        telemetry.setPadding(tPad, tPad, tPad, tPad);
+
+        homeRootfsValue = addTelemetryRow(telemetry, "Rootfs", "Checking…");
+        homeStateValue = addTelemetryRow(telemetry, "Lifecycle", "STOPPED");
+        homeGenValue = addTelemetryRow(telemetry, "Generation", "0");
+        homeProcsValue = addTelemetryRow(telemetry, "Active Procs", "0");
+        homeLockValue = addTelemetryRow(telemetry, "Runtime Lock", "Released");
+        container.addView(telemetry);
+
+        homeErrorBanner = GhostTheme.monoLabel(this, "", 12, GhostTheme.ACCENT_RED);
+        homeErrorBanner.setBackground(GhostTheme.boxDrawable(this, GhostTheme.BG_SURFACE, GhostTheme.ACCENT_RED, 8));
+        homeErrorBanner.setPadding(tPad, GhostTheme.dp(this, 10), tPad, GhostTheme.dp(this, 10));
+        LinearLayout.LayoutParams errLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        errLp.topMargin = GhostTheme.dp(this, 12);
+        homeErrorBanner.setLayoutParams(errLp);
+        homeErrorBanner.setVisibility(View.GONE);
+        container.addView(homeErrorBanner);
+
+        // Controls
+        container.addView(GhostTheme.sectionHeader(this, "LIFECYCLE CONTROLS"));
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        startButton = GhostTheme.actionButton(this, "Start Debian", GhostTheme.ACCENT_GREEN);
+        LinearLayout.LayoutParams bLp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        bLp1.rightMargin = GhostTheme.dp(this, 8);
+        startButton.setLayoutParams(bLp1);
+        startButton.setOnClickListener(v -> onStartClicked());
+        btnRow.addView(startButton);
+
+        stopButton = GhostTheme.actionButton(this, "Stop Debian", GhostTheme.ACCENT_RED);
+        LinearLayout.LayoutParams bLp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        stopButton.setLayoutParams(bLp2);
+        stopButton.setOnClickListener(v -> onStopClicked());
+        btnRow.addView(stopButton);
+        container.addView(btnRow);
+
+        resetButton = GhostTheme.actionButton(this, "Reset Failed State", GhostTheme.ACCENT_AMBER);
+        LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        resetLp.topMargin = GhostTheme.dp(this, 10);
+        resetButton.setLayoutParams(resetLp);
+        resetButton.setVisibility(View.GONE);
+        resetButton.setOnClickListener(v -> {
+            if (bound && runtimeService != null) runtimeService.resetFromFailedAsync();
+        });
+        container.addView(resetButton);
+
+        openTerminalButton = GhostTheme.actionButton(this, "Open Terminal", GhostTheme.ACCENT_BLUE);
+        LinearLayout.LayoutParams termLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        termLp.topMargin = GhostTheme.dp(this, 10);
+        openTerminalButton.setLayoutParams(termLp);
+        openTerminalButton.setOnClickListener(v -> selectTab(TAB_TERMINAL));
+        container.addView(openTerminalButton);
+
+        sv.addView(container);
+        return sv;
+    }
+
+    private TextView addTelemetryRow(LinearLayout parent, String key, String initialVal) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, GhostTheme.dp(this, 4), 0, GhostTheme.dp(this, 4));
+
+        TextView kView = GhostTheme.monoLabel(this, key, 12, GhostTheme.TEXT_MUTED);
+        kView.setLayoutParams(new LinearLayout.LayoutParams(GhostTheme.dp(this, 118), LinearLayout.LayoutParams.WRAP_CONTENT));
+        row.addView(kView);
+
+        TextView vView = GhostTheme.monoLabel(this, initialVal, 12, GhostTheme.TEXT_PRIMARY);
+        vView.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f));
+        row.addView(vView);
+
+        parent.addView(row);
+        return vView;
+    }
+
+    private View buildTerminalView() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        int pad = GhostTheme.dp(this, 12);
+        layout.setPadding(pad, pad, pad, pad);
+
+        // Top terminal status bar
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(0, 0, 0, GhostTheme.dp(this, 8));
+
+        TextView modeLabel = GhostTheme.monoLabel(this, "Debian Command Runner (No PTY)", 12, GhostTheme.TEXT_MUTED);
+        modeLabel.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f));
+        topBar.addView(modeLabel);
+
+        termStateBadge = new TextView(this);
+        termStateBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        GhostTheme.applyStatusBadge(this, termStateBadge, RuntimeState.State.STOPPED);
+        topBar.addView(termStateBadge);
+        layout.addView(topBar);
+
+        // Dark monospace scrollable output
+        termScroll = new ScrollView(this);
+        termScroll.setBackground(GhostTheme.boxDrawable(this, GhostTheme.BG_TERMINAL, GhostTheme.BORDER, 8));
+        int tPad = GhostTheme.dp(this, 10);
+        termScroll.setPadding(tPad, tPad, tPad, tPad);
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f);
+        termScroll.setLayoutParams(scrollLp);
+
+        termOutputView = GhostTheme.monoLabel(this, "", 12, GhostTheme.TEXT_PRIMARY);
+        termOutputView.setText("", TextView.BufferType.EDITABLE);
+        termOutputView.setTextIsSelectable(true);
+        termScroll.addView(termOutputView);
+        layout.addView(termScroll);
+
+        // History + Clear bar
+        LinearLayout toolsRow = new LinearLayout(this);
+        toolsRow.setOrientation(LinearLayout.HORIZONTAL);
+        toolsRow.setPadding(0, GhostTheme.dp(this, 8), 0, GhostTheme.dp(this, 6));
+
+        histPrevButton = GhostTheme.actionButton(this, "Prev", GhostTheme.BORDER);
+        histPrevButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        histPrevButton.setMinHeight(GhostTheme.dp(this, 36));
+        LinearLayout.LayoutParams hLp1 = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hLp1.rightMargin = GhostTheme.dp(this, 6);
+        histPrevButton.setLayoutParams(hLp1);
+        histPrevButton.setOnClickListener(v -> stepHistory(-1));
+        toolsRow.addView(histPrevButton);
+
+        histNextButton = GhostTheme.actionButton(this, "Next", GhostTheme.BORDER);
+        histNextButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        histNextButton.setMinHeight(GhostTheme.dp(this, 36));
+        LinearLayout.LayoutParams hLp2 = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hLp2.rightMargin = GhostTheme.dp(this, 6);
+        histNextButton.setLayoutParams(hLp2);
+        histNextButton.setOnClickListener(v -> stepHistory(1));
+        toolsRow.addView(histNextButton);
+
+        View spacer = new View(this);
+        spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1.0f));
+        toolsRow.addView(spacer);
+
+        clearButton = GhostTheme.actionButton(this, "Clear", GhostTheme.BORDER);
+        clearButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        clearButton.setMinHeight(GhostTheme.dp(this, 36));
+        clearButton.setOnClickListener(v -> clearTerminalOutput());
+        toolsRow.addView(clearButton);
+        layout.addView(toolsRow);
+
+        // Command input + Execute/Cancel row (always visible above keyboard)
+        commandInput = new EditText(this);
+        commandInput.setHint("root@debian:~# enter command (e.g. id, uname -m)");
+        commandInput.setHintTextColor(GhostTheme.TEXT_MUTED);
+        commandInput.setTextColor(GhostTheme.TEXT_PRIMARY);
+        commandInput.setTypeface(Typeface.MONOSPACE);
+        commandInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        commandInput.setSingleLine(true);
+        commandInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        commandInput.setBackground(GhostTheme.boxDrawable(this, GhostTheme.BG_SURFACE, GhostTheme.BORDER, 8));
+        int inPad = GhostTheme.dp(this, 12);
+        commandInput.setPadding(inPad, inPad, inPad, inPad);
+        commandInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEND
+                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER && event.getAction() == KeyEvent.ACTION_DOWN)) {
+                if (execButton.isEnabled()) onExecClicked();
+                return true;
+            }
+            return false;
+        });
+        layout.addView(commandInput);
+
+        LinearLayout execRow = new LinearLayout(this);
+        execRow.setOrientation(LinearLayout.HORIZONTAL);
+        execRow.setPadding(0, GhostTheme.dp(this, 8), 0, 0);
+
+        execButton = GhostTheme.actionButton(this, "Execute", GhostTheme.ACCENT_BLUE);
+        LinearLayout.LayoutParams eLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        eLp.rightMargin = GhostTheme.dp(this, 8);
+        execButton.setLayoutParams(eLp);
+        execButton.setOnClickListener(v -> onExecClicked());
+        execRow.addView(execButton);
+
+        cancelButton = GhostTheme.actionButton(this, "Cancel", GhostTheme.ACCENT_RED);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        cancelButton.setLayoutParams(cLp);
+        cancelButton.setOnClickListener(v -> onCancelClicked());
+        execRow.addView(cancelButton);
+        layout.addView(execRow);
+
+        return layout;
+    }
+
+    private View buildSettingsView() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        int pad = GhostTheme.dp(this, 16);
+        layout.setPadding(pad, pad, pad, pad);
+
+        TextView heading = new TextView(this);
+        heading.setText("Runtime & App Settings");
+        heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        heading.setTextColor(GhostTheme.TEXT_PRIMARY);
+        layout.addView(heading);
+
+        layout.addView(GhostTheme.sectionHeader(this, "RUNTIME CONFIGURATION"));
+
+        settingsInfoView = GhostTheme.monoLabel(this, "Loading runtime paths…", 12, GhostTheme.TEXT_PRIMARY);
+        settingsInfoView.setBackground(GhostTheme.boxDrawable(this, GhostTheme.BG_SURFACE, GhostTheme.BORDER, 10));
+        int sPad = GhostTheme.dp(this, 14);
+        settingsInfoView.setPadding(sPad, sPad, sPad, sPad);
+        settingsInfoView.setLineSpacing(0, 1.35f);
+        layout.addView(settingsInfoView);
+
+        sv.addView(layout);
+        return sv;
+    }
+
+    private View buildBottomNav() {
+        LinearLayout nav = new LinearLayout(this);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setBackgroundColor(GhostTheme.BG_SURFACE);
+        nav.setPadding(0, GhostTheme.dp(this, 4), 0, GhostTheme.dp(this, 4));
+
+        navHomeBtn = navTabButton("Home", TAB_HOME);
+        navTerminalBtn = navTabButton("Terminal", TAB_TERMINAL);
+        navSettingsBtn = navTabButton("Settings", TAB_SETTINGS);
+
+        nav.addView(navHomeBtn);
+        nav.addView(navTerminalBtn);
+        nav.addView(navSettingsBtn);
+        return nav;
+    }
+
+    private Button navTabButton(String label, final int tabIndex) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setMinHeight(GhostTheme.dp(this, 48));
+        b.setBackgroundColor(GhostTheme.BG_SURFACE);
+        b.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f));
+        b.setOnClickListener(v -> selectTab(tabIndex));
+        return b;
+    }
+
+    private void selectTab(int tab) {
+        activeTab = tab;
+        homeView.setVisibility(tab == TAB_HOME ? View.VISIBLE : View.GONE);
+        terminalView.setVisibility(tab == TAB_TERMINAL ? View.VISIBLE : View.GONE);
+        settingsView.setVisibility(tab == TAB_SETTINGS ? View.VISIBLE : View.GONE);
+
+        styleNavTab(navHomeBtn, tab == TAB_HOME);
+        styleNavTab(navTerminalBtn, tab == TAB_TERMINAL);
+        styleNavTab(navSettingsBtn, tab == TAB_SETTINGS);
+    }
+
+    private void styleNavTab(Button b, boolean selected) {
+        b.setTextColor(selected ? GhostTheme.ACCENT_BLUE : GhostTheme.TEXT_MUTED);
+        b.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        b.setBackground(selected
+            ? GhostTheme.boxDrawable(this, GhostTheme.BG_PRIMARY, GhostTheme.ACCENT_BLUE, 6)
+            : GhostTheme.boxDrawable(this, GhostTheme.BG_SURFACE, GhostTheme.BG_SURFACE, 6));
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, REQ_POST_NOTIFICATIONS);
+            }
+        }
+    }
+
+    private void refreshRootfsAndSettings() {
+        new Thread(() -> {
+            RuntimePaths p = new RuntimePaths(this);
+            RootfsProvisioner.ValidationReport vr = RootfsProvisioner.validateExisting(p);
+            String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0)
+                ? Build.SUPPORTED_ABIS[0] : "arm64-v8a";
+            String settingsText = ""
+                + "Package       : " + getPackageName() + "\n"
+                + "Android UID   : " + android.os.Process.myUid() + "\n"
+                + "Device ABI    : " + abi + "\n"
+                + "Android SDK   : API " + Build.VERSION.SDK_INT + "\n"
+                + "Rootfs Status : " + vr.status + "\n"
+                + "Rootfs Path   : " + vr.canonicalPath + "\n"
+                + "State File    : " + p.stateFile.getAbsolutePath() + "\n"
+                + "PRoot Binary  : " + p.proot.getAbsolutePath() + "\n"
+                + "Service Mode  : specialUse FGS (START_NOT_STICKY, non-exported)\n"
+                + "Terminal Mode : Non-interactive command runner (PTY in Phase 1I)\n"
+                + "Provisioning  : Validates existing rootfs; in-APK archive deferred to 1H.5";
+
+            runOnUiThread(() -> {
+                homeRootfsValue.setText(vr.status + (vr.debianVersion.isEmpty() ? "" : " (Debian " + vr.debianVersion + ")"));
+                homeRootfsValue.setTextColor(vr.isReady() ? GhostTheme.ACCENT_GREEN : GhostTheme.ACCENT_RED);
+                if (!vr.isReady()) {
+                    homeErrorBanner.setText(vr.message);
+                    homeErrorBanner.setVisibility(View.VISIBLE);
+                }
+                settingsInfoView.setText(settingsText);
+            });
+        }, "ghostos-rootfs-check").start();
+    }
+
+    private void onStartClicked() {
+        homeErrorBanner.setVisibility(View.GONE);
+        Intent startIntent = new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_START);
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(startIntent);
+        } else {
+            startService(startIntent);
+        }
+    }
+
+    private void onStopClicked() {
+        homeErrorBanner.setVisibility(View.GONE);
+        if (bound && runtimeService != null) {
+            runtimeService.stopRuntimeAsync();
+        } else {
+            Intent stopIntent = new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_STOP);
+            startService(stopIntent);
+        }
+    }
+
+    private void onExecClicked() {
+        if (!bound || runtimeService == null) {
+            appendTerminalSpan("[error] RuntimeService not bound\n\n", GhostTheme.ACCENT_RED);
+            return;
+        }
+        String cmd = commandInput.getText().toString().trim();
+        if (cmd.isEmpty()) {
+            return;
+        }
+        recordHistory(cmd);
+        commandInput.setText("");
+        GhostTheme.styleButtonEnabled(this, execButton, false, GhostTheme.ACCENT_BLUE);
+
+        appendTerminalSpan("root@debian:~$ ", GhostTheme.ACCENT_GREEN);
+        appendTerminalSpan(cmd + "\n", GhostTheme.ACCENT_BLUE);
+
+        String[] argv = new String[]{"/bin/bash", "-c", cmd};
+        runtimeService.executeGuestCommand(argv, cmd, new RuntimeService.CommandCallback() {
+            @Override
+            public void onStarted(String sessionId) {
+                activeCommandSessionId = sessionId;
+                runOnUiThread(() -> GhostTheme.styleButtonEnabled(MainActivity.this, cancelButton, true, GhostTheme.ACCENT_RED));
+            }
+
+            @Override
+            public void onOutput(String chunk, boolean isStderr) {
+                if (chunk != null && !chunk.isEmpty()) {
+                    appendTerminalSpan(chunk, isStderr ? GhostTheme.ACCENT_RED : GhostTheme.TEXT_PRIMARY);
+                }
+            }
+
+            @Override
+            public void onCompleted(DebianRuntime.Result result, String error) {
+                activeCommandSessionId = null;
+                runOnUiThread(() -> {
+                    GhostTheme.styleButtonEnabled(MainActivity.this, cancelButton, false, GhostTheme.ACCENT_RED);
+                    boolean canExec = (lastKnownState == RuntimeState.State.RUNNING);
+                    GhostTheme.styleButtonEnabled(MainActivity.this, execButton, canExec, GhostTheme.ACCENT_BLUE);
+
+                    if (error != null) {
+                        appendTerminalSpan("\n[error] " + error + "\n\n", GhostTheme.ACCENT_RED);
+                        return;
+                    }
+                    String suffix = "[exit=" + result.exitCode + " • " + result.millis + "ms]\n\n";
+                    boolean needsNewline = (!result.stdout.isEmpty() && !result.stdout.endsWith("\n"))
+                        || (!result.stderr.isEmpty() && !result.stderr.endsWith("\n"));
+                    appendTerminalSpan((needsNewline ? "\n" : "") + suffix, GhostTheme.TEXT_MUTED);
+                });
+            }
+        });
+    }
+
+    private void onCancelClicked() {
+        String sid = activeCommandSessionId;
+        if (sid != null && bound && runtimeService != null) {
+            runtimeService.cancelCommand(sid);
+            GhostTheme.styleButtonEnabled(this, cancelButton, false, GhostTheme.ACCENT_RED);
+        }
+    }
+
+    private void recordHistory(String cmd) {
+        if (commandHistory.isEmpty() || !commandHistory.get(commandHistory.size() - 1).equals(cmd)) {
+            if (commandHistory.size() >= 20) {
+                commandHistory.remove(0);
+            }
+            commandHistory.add(cmd);
+        }
+        historyCursor = commandHistory.size();
+    }
+
+    private void stepHistory(int delta) {
+        if (commandHistory.isEmpty()) return;
+        historyCursor = Math.max(0, Math.min(commandHistory.size(), historyCursor + delta));
+        if (historyCursor < commandHistory.size()) {
+            commandInput.setText(commandHistory.get(historyCursor));
+            commandInput.setSelection(commandInput.getText().length());
+        } else {
+            commandInput.setText("");
+        }
+    }
+
+    private void clearTerminalOutput() {
+        synchronized (outputQueueLock) {
+            pendingOutputQueue.clear();
+            pendingOutputChars = 0;
+            pendingDiscardedChars = 0;
+        }
+        totalDiscardedChars = 0;
+        Editable editable = termOutputView.getEditableText();
+        if (editable != null) {
+            editable.clear();
+        } else {
+            termOutputView.setText("", TextView.BufferType.EDITABLE);
+        }
+    }
+
+    private void appendTerminalSpan(String text, int color) {
+        if (text == null || text.isEmpty()) return;
+        synchronized (outputQueueLock) {
+            OutputSpan tail = pendingOutputQueue.peekLast();
+            if (tail != null && tail.color == color && tail.text.length() + text.length() <= 4096) {
+                pendingOutputQueue.pollLast();
+                pendingOutputQueue.addLast(new OutputSpan(tail.text + text, color));
+            } else {
+                pendingOutputQueue.addLast(new OutputSpan(text, color));
+            }
+            pendingOutputChars += text.length();
+            while (pendingOutputChars > MAX_TERMINAL_CHARS && pendingOutputQueue.size() > 1) {
+                OutputSpan dropped = pendingOutputQueue.pollFirst();
+                pendingOutputChars -= dropped.text.length();
+                pendingDiscardedChars += dropped.text.length();
+            }
+            if (!flushScheduled) {
+                flushScheduled = true;
+                uiHandler.postDelayed(flushRunnable, UI_FLUSH_INTERVAL_MS);
+            }
+        }
+    }
+
+    private void flushTerminalQueue() {
+        if (isFinishing() || isDestroyed()) return;
+
+        List<OutputSpan> drained;
+        long queueDropped;
+        synchronized (outputQueueLock) {
+            flushScheduled = false;
+            if (pendingOutputQueue.isEmpty() && pendingDiscardedChars == 0) {
+                return;
+            }
+            drained = new ArrayList<>(pendingOutputQueue);
+            pendingOutputQueue.clear();
+            pendingOutputChars = 0;
+            queueDropped = pendingDiscardedChars;
+            pendingDiscardedChars = 0;
+        }
+
+        Editable editable = termOutputView.getEditableText();
+        if (editable == null) {
+            termOutputView.setText("", TextView.BufferType.EDITABLE);
+            editable = termOutputView.getEditableText();
+        }
+
+        if (queueDropped > 0) {
+            totalDiscardedChars += queueDropped;
+        }
+
+        if (!drained.isEmpty()) {
+            SpannableStringBuilder batch = new SpannableStringBuilder();
+            for (OutputSpan span : drained) {
+                int start = batch.length();
+                String chunk = span.text;
+                if (chunk.length() > MAX_TERMINAL_CHARS) {
+                    int skip = chunk.length() - MAX_TERMINAL_CHARS;
+                    totalDiscardedChars += skip;
+                    chunk = chunk.substring(skip);
+                }
+                batch.append(chunk);
+                batch.setSpan(new ForegroundColorSpan(span.color), start, batch.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            editable.append(batch);
+        }
+
+        if (editable.length() > MAX_TERMINAL_CHARS) {
+            stripExistingDiscardBanner(editable);
+            int excess = editable.length() - TRIM_TARGET_CHARS;
+            if (excess > 0 && excess < editable.length()) {
+                int cut = excess;
+                int searchLimit = Math.min(editable.length(), excess + 256);
+                for (int i = excess; i < searchLimit; i++) {
+                    if (editable.charAt(i) == '\n') {
+                        cut = i + 1;
+                        break;
+                    }
+                }
+                totalDiscardedChars += cut;
+                editable.delete(0, cut);
+            }
+        }
+
+        if (totalDiscardedChars > 0) {
+            updateDiscardBanner(editable, totalDiscardedChars);
+        }
+
+        if (!scrollScheduled) {
+            scrollScheduled = true;
+            termScroll.post(() -> {
+                scrollScheduled = false;
+                if (!isFinishing() && !isDestroyed()) {
+                    termScroll.fullScroll(View.FOCUS_DOWN);
+                }
+            });
+        }
+    }
+
+    private void stripExistingDiscardBanner(Editable editable) {
+        if (editable.length() >= DISCARD_BANNER_PREFIX.length()
+                && editable.subSequence(0, DISCARD_BANNER_PREFIX.length()).toString().equals(DISCARD_BANNER_PREFIX)) {
+            int nl = -1;
+            int limit = Math.min(editable.length(), 160);
+            for (int i = 0; i < limit; i++) {
+                if (editable.charAt(i) == '\n') {
+                    nl = i;
+                    break;
+                }
+            }
+            if (nl >= 0) {
+                editable.delete(0, nl + 1);
+            }
+        }
+    }
+
+    private void updateDiscardBanner(Editable editable, long discardedChars) {
+        String banner = DISCARD_BANNER_PREFIX + (discardedChars / 1024) + " KB / " + discardedChars + " chars omitted]\n";
+        stripExistingDiscardBanner(editable);
+        editable.insert(0, banner);
+        editable.setSpan(new ForegroundColorSpan(GhostTheme.ACCENT_AMBER), 0, banner.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    }
+
+    @Override
+    public void onRuntimeStateChanged(RuntimeState.State state, long generation, int activeProcs, String detail) {
+        runOnUiThread(() -> {
+            lastKnownState = state;
+            lastKnownGen = generation;
+            lastKnownProcs = activeProcs;
+
+            GhostTheme.applyStatusBadge(this, homeStateBadge, state);
+            GhostTheme.applyStatusBadge(this, termStateBadge, state);
+
+            homeStateValue.setText(state.name());
+            homeStateValue.setTextColor(GhostTheme.colorForState(state));
+            homeGenValue.setText(String.valueOf(generation));
+            homeProcsValue.setText(String.valueOf(activeProcs));
+
+            boolean lockHeld = bound && runtimeService != null && runtimeService.getController().isLockHeld();
+            homeLockValue.setText(lockHeld ? "Held (runtime.lock)" : "Released");
+            homeLockValue.setTextColor(lockHeld ? GhostTheme.ACCENT_GREEN : GhostTheme.TEXT_MUTED);
+
+            if (state == RuntimeState.State.FAILED && detail != null && !detail.isEmpty()) {
+                homeErrorBanner.setText(detail);
+                homeErrorBanner.setVisibility(View.VISIBLE);
+            } else if (state == RuntimeState.State.RUNNING) {
+                homeErrorBanner.setVisibility(View.GONE);
+            }
+
+            GhostTheme.styleButtonEnabled(this, startButton, state == RuntimeState.State.STOPPED, GhostTheme.ACCENT_GREEN);
+            boolean canStop = (state == RuntimeState.State.RUNNING
+                || state == RuntimeState.State.STARTING
+                || state == RuntimeState.State.RECOVERING);
+            GhostTheme.styleButtonEnabled(this, stopButton, canStop, GhostTheme.ACCENT_RED);
+
+            boolean canReset = (state == RuntimeState.State.FAILED) && !lockHeld;
+            resetButton.setVisibility(state == RuntimeState.State.FAILED ? View.VISIBLE : View.GONE);
+            GhostTheme.styleButtonEnabled(this, resetButton, canReset, GhostTheme.ACCENT_AMBER);
+
+            boolean canExec = (state == RuntimeState.State.RUNNING) && (activeCommandSessionId == null);
+            GhostTheme.styleButtonEnabled(this, execButton, canExec, GhostTheme.ACCENT_BLUE);
+            GhostTheme.styleButtonEnabled(this, cancelButton, activeCommandSessionId != null, GhostTheme.ACCENT_RED);
+        });
+    }
+}

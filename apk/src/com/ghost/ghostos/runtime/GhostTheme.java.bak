@@ -1,0 +1,120 @@
+package com.ghost.ghostos.runtime;
+
+import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.widget.Button;
+import android.widget.TextView;
+
+/**
+ * Shared dark Linux theme palette and view helpers for GhostOS (Phase 1H.4).
+ */
+final class GhostTheme {
+    static final int BG_PRIMARY   = Color.parseColor("#0B0F14");
+    static final int BG_SURFACE   = Color.parseColor("#131A22");
+    static final int BG_TERMINAL  = Color.parseColor("#070A0E");
+    static final int BORDER       = Color.parseColor("#1F2A37");
+    static final int TEXT_PRIMARY = Color.parseColor("#E6EDF3");
+    static final int TEXT_MUTED   = Color.parseColor("#8B949E");
+
+    static final int ACCENT_BLUE  = Color.parseColor("#58A6FF");
+    static final int ACCENT_GREEN = Color.parseColor("#3FB950");
+    static final int ACCENT_AMBER = Color.parseColor("#D29922");
+    static final int ACCENT_RED   = Color.parseColor("#F85149");
+
+    private GhostTheme() { }
+
+    static int dp(Context c, int dp) {
+        return Math.round(TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, dp, c.getResources().getDisplayMetrics()));
+    }
+
+    static GradientDrawable boxDrawable(Context c, int fillColor, int strokeColor, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fillColor);
+        d.setStroke(Math.max(1, dp(c, 1)), strokeColor);
+        d.setCornerRadius(dp(c, radiusDp));
+        return d;
+    }
+
+    static GradientDrawable pillDrawable(Context c, int strokeColor, int fillColor) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fillColor);
+        d.setStroke(Math.max(1, dp(c, 1)), strokeColor);
+        d.setCornerRadius(dp(c, 999));
+        return d;
+    }
+
+    static Button actionButton(Context c, String label, int accentColor) {
+        Button b = new Button(c);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(TEXT_PRIMARY);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setMinHeight(dp(c, 46));
+        b.setPadding(dp(c, 14), dp(c, 8), dp(c, 14), dp(c, 8));
+        b.setBackground(boxDrawable(c, BG_SURFACE, accentColor, 8));
+        return b;
+    }
+
+    static void styleButtonEnabled(Context c, Button b, boolean enabled, int accentColor) {
+        b.setEnabled(enabled);
+        if (enabled) {
+            b.setTextColor(TEXT_PRIMARY);
+            b.setBackground(boxDrawable(c, BG_SURFACE, accentColor, 8));
+        } else {
+            b.setTextColor(TEXT_MUTED);
+            b.setBackground(boxDrawable(c, BG_PRIMARY, BORDER, 8));
+        }
+    }
+
+    static TextView monoLabel(Context c, String text, int sizeSp, int color) {
+        TextView tv = new TextView(c);
+        tv.setText(text);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
+        tv.setTextColor(color);
+        return tv;
+    }
+
+    static TextView sectionHeader(Context c, String text) {
+        TextView tv = new TextView(c);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(TEXT_MUTED);
+        tv.setPadding(0, dp(c, 12), 0, dp(c, 6));
+        return tv;
+    }
+
+    static int colorForState(RuntimeState.State state) {
+        if (state == null) return TEXT_MUTED;
+        switch (state) {
+            case RUNNING:
+                return ACCENT_GREEN;
+            case STARTING:
+            case RECOVERING:
+            case STOPPING:
+                return ACCENT_AMBER;
+            case FAILED:
+                return ACCENT_RED;
+            case STOPPED:
+            default:
+                return TEXT_MUTED;
+        }
+    }
+
+    static void applyStatusBadge(Context c, TextView badge, RuntimeState.State state) {
+        int col = colorForState(state);
+        badge.setText(state != null ? state.name() : "UNKNOWN");
+        badge.setTextColor(col);
+        badge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        badge.setGravity(Gravity.CENTER);
+        badge.setPadding(dp(c, 10), dp(c, 4), dp(c, 10), dp(c, 4));
+        badge.setBackground(pillDrawable(c, col, BG_SURFACE));
+    }
+}
