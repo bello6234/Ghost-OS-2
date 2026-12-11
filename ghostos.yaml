@@ -1,0 +1,26 @@
+project:
+  name: GhostOS
+  repository: https://github.com/bello6234/Ghost-OS-2
+  branch: main
+  phase: 1H.4.2
+  status: archived
+
+target_environment:
+  device: Redmi 14C (2409BRN2CA)
+  android_version: 16
+  arch: arm64-v8a
+  build_host: Termux (no PC, no Gradle)
+  guest_os: Debian 13 (Trixie) ARM64 via PRoot
+
+components:
+  android_package: com.ghost.ghostos.runtime
+  vnc_client_class: src/com/ghost/ghostos/runtime/VncView.java
+  main_activity_class: src/com/ghost/ghostos/runtime/MainActivity.java
+  build_script: apk/build-apk-1h4-debug.sh
+  vnc_endpoint: 127.0.0.1:5901
+  vnc_display: ":1"
+  vnc_session: openbox + thunar over Xtigervnc
+
+notes:
+  - Full Linux X11 desktop GUIs require display bridging (VNC) or custom native Android UI rather than turning Debian GUI directly into a native APK.
+  - Inside PRoot Debian, $HOME is /root; APK build scripts live in the Termux checkout directory.
